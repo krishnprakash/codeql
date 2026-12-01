@@ -123,11 +123,88 @@ private module Internal {
         any(IR::Instruction def | def.writes(v, _)).getRoot() = f
       )
     }
+
+    cached
+    predicate ssaCachedStageRevRef() {
+      Ssa::ssaCachedStageRevRef1() and DataFlowIntegrationImpl::ssaCachedStageRevRef2()
+    }
   }
 }
 
 import Internal
 import SsaImplCommon::Make<Location, CfgImpl::Cfg, SsaInput> as Impl
+
+private module PublicSsaInput implements Impl::SsaInputSig {
+  private import go as G
+
+  class Expr = G::Expr;
+
+  class Parameter = G::Parameter;
+
+  class VariableWrite extends IR::WriteInstruction {
+    Expr asExpr() { none() }
+
+    Expr getValue() { result = this.getRhs().(IR::EvalInstruction).getExpr() }
+
+    predicate isParameterInit(Parameter p) { this = IR::initParamInstruction(p) }
+  }
+
+  predicate explicitWrite(VariableWrite w, BasicBlock bb, int i, SsaSourceVariable v) {
+    w = bb.getNode(i) and
+    defAt(bb, i, v)
+  }
+
+  predicate explicitRead(Expr e, SsaSourceVariable v) { IR::evalExprInstruction(e).reads(v) }
+}
+
+module Ssa = Impl::MakeSsa<PublicSsaInput>;
+
+private module DataFlowIntegrationInput implements Impl::DataFlowIntegrationInputSig {
+  private import codeql.util.Void
+
+  predicate ssaDefHasSource(Impl::WriteDefinition def) { def instanceof Ssa::SsaExplicitWrite }
+
+  predicate allowFlowIntoUncertainDef(Impl::UncertainWriteDefinition def) { any() }
+
+  // Keep Go's field-sensitive barrier guards rather than adding definition-level barriers.
+  class GuardValue = Void;
+
+  class Guard extends Void {
+    string toString() { none() }
+
+    predicate hasValueBranchEdge(BasicBlock bb1, BasicBlock bb2, GuardValue val) { none() }
+
+    predicate valueControlsBranchEdge(BasicBlock bb1, BasicBlock bb2, GuardValue val) { none() }
+  }
+
+  predicate guardDirectlyControlsBlock(Guard guard, BasicBlock bb, GuardValue val) { none() }
+
+  predicate supportBarrierGuardsOnPhiEdges() { none() }
+}
+
+private module DataFlowIntegrationImpl = Impl::DataFlowIntegration<DataFlowIntegrationInput>;
+
+/** Provides shared SSA nodes and local flow steps for Go data-flow analysis. */
+cached
+module DataFlowIntegration {
+  import DataFlowIntegrationImpl
+
+  /**
+   * Holds if the value of `v` flows from `nodeFrom` to `nodeTo` in one local SSA step.
+   *
+   * `isUseStep` is `true` when `nodeFrom` is a (post-update) read node and
+   * `nodeTo` is a read node or phi (read) node.
+   */
+  cached
+  predicate localFlowStep(SsaSourceVariable v, Node nodeFrom, Node nodeTo, boolean isUseStep) {
+    DataFlowIntegrationImpl::localFlowStep(v, nodeFrom, nodeTo, isUseStep)
+  }
+}
+
+/** Gets the control-flow root containing `def`. */
+ControlFlow::Root getSsaDefinitionRoot(Ssa::SsaDefinition def) {
+  result = def.getBasicBlock().getScope()
+}
 
 final class Definition = Impl::Definition;
 

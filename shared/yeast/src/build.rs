@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Ast, ContextNodeId, FieldId, Id, IntoFieldIds, IntoLocationRanges, KindId, NodeContent,
-    OutputAst, OutputId, Range, TranslatorHandle,
+    Ast, ContextNodeId, FieldId, Id, IntoFieldIds, KindId, LocationSource, NodeContent, OutputAst,
+    OutputId, Range, TranslatorHandle,
 };
 
 /// Context for building new AST nodes during a transformation.
@@ -118,11 +118,10 @@ impl<'a, C> BuildCtx<'a, C> {
             .output
             .get_node(id)
             .is_some_and(|node| node.source_range().is_none())
+            && let Some(source_range) = self.source_range
         {
-            if let Some(source_range) = self.source_range {
-                self.output
-                    .extend_source_range(id, source_range.empty_at_start());
-            }
+            self.output
+                .extend_source_range(id, source_range.empty_at_start());
         }
         if !has_explicit_source_range {
             self.created_nodes_without_source_range.insert(id);
@@ -200,8 +199,8 @@ impl<'a, C> BuildCtx<'a, C> {
     }
 
     #[doc(hidden)]
-    pub fn extend_location_ranges<V: IntoLocationRanges<C>>(&self, value: V, out: &mut Vec<Range>) {
-        value.extend_ranges(self, out);
+    pub fn location_source_range<S: LocationSource>(&self, source: S) -> Option<Range> {
+        source.location_range(self)
     }
 
     /// Return an empty range between two non-overlapping nodes.

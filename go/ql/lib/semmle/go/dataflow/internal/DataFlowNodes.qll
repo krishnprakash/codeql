@@ -4,14 +4,18 @@ module;
 private import go
 private import semmle.go.dataflow.FunctionInputsAndOutputs
 private import semmle.go.dataflow.FlowSummary
+private import semmle.go.dataflow.SsaImpl as SsaImpl
 private import DataFlowPrivate
 private import FlowSummaryImpl as FlowSummaryImpl
 private import semmle.go.dataflow.ExternalFlow
+
+private module SsaFlow = SsaImpl::DataFlowIntegration;
 
 cached
 private newtype TNode =
   MkInstructionNode(IR::Instruction insn) or
   MkSsaNode(SsaDefinition ssa) or
+  MkSsaSynthReadNode(SsaFlow::SsaSynthReadNode ssa) or
   MkGlobalFunctionNode(Function f) or
   MkImplicitVarargsSlice(IR::EvalInstruction ins) {
     // We only use CallExprs with an EvalInstruction to guarantee reachability.
@@ -24,6 +28,49 @@ private newtype TNode =
 /** Nodes intended for only use inside the data-flow libraries. */
 module Private {
   private import DataFlowDispatch
+
+  /** A synthetic SSA read at a control-flow merge. */
+  class SsaSynthReadNode extends Node, MkSsaSynthReadNode {
+    private SsaFlow::SsaSynthReadNode ssa;
+
+    SsaSynthReadNode() { this = MkSsaSynthReadNode(ssa) }
+
+    SsaFlow::SsaSynthReadNode getSsaNode() { result = ssa }
+
+    override ControlFlow::Root getRoot() { result = ssa.getBasicBlock().getScope() }
+
+    override BasicBlock getBasicBlock() { result = ssa.getBasicBlock() }
+
+    override Type getType() { result = ssa.getSourceVariable().getType() }
+
+    override string getNodeKind() { result = "SSA synthetic read" }
+
+    override string toString() { result = ssa.toString() }
+
+    override Location getLocation() { result = ssa.getLocation() }
+  }
+
+  /** Gets the Go data-flow node corresponding to `n`. */
+  Node getNodeFromSsaNode(SsaFlow::Node n) {
+    result.(SsaNode).getDefinition() = n.(SsaFlow::SsaDefinitionNode).getDefinition()
+    or
+    result.(SsaSynthReadNode).getSsaNode() = n
+    or
+    exists(IR::Instruction insn, SsaSourceVariable v |
+      n.(SsaFlow::ReadNode).readsAt(insn, v) and
+      insn.reads(v) and
+      result.asInstruction() = insn
+    )
+    or
+    exists(IR::Instruction insn, SsaSourceVariable v |
+      n.(SsaFlow::PostUpdateReadNode).readsAt(insn, v) and
+      insn.reads(v) and
+      result.(PostUpdateNode).getPreUpdateNode().asInstruction() = insn
+    )
+    or
+    result.asInstruction() =
+      n.(SsaFlow::WriteDefSourceNode).getDefinition().(SsaExplicitWrite).getDefinition().getRhs()
+  }
 
   /** Gets the callable in which this node occurs. */
   DataFlowCallable nodeGetEnclosingCallable(Node n) {
@@ -148,21 +195,6 @@ module Public {
     /** Gets the location of this node. */
     Location getLocation() { none() }
 
-    /**
-     * DEPRECATED: Use `getLocation()` instead.
-     *
-     * Holds if this element is at the specified location.
-     * The location spans column `startcolumn` of line `startline` to
-     * column `endcolumn` of line `endline` in file `filepath`.
-     * For more information, see
-     * [Locations](https://codeql.github.com/docs/writing-codeql-queries/providing-locations-in-codeql-queries/).
-     */
-    deprecated predicate hasLocationInfo(
-      string filepath, int startline, int startcolumn, int endline, int endcolumn
-    ) {
-      this.getLocation().hasLocationInfo(filepath, startline, startcolumn, endline, endcolumn)
-    }
-
     /** Gets the file in which this node appears. */
     File getFile() { result = this.getLocation().getFile() }
 
@@ -286,19 +318,29 @@ module Public {
 
     SsaNode() { this = MkSsaNode(ssa) }
 
-    /** Gets the node whose value is stored in this SSA variable, if any. */
-    Node getInit() { result = DataFlow::instructionNode(ssa.(SsaExplicitDefinition).getRhs()) }
+    /** Gets the node whose value is stored in this SSA definition, if any. */
+    Node getInit() {
+      result = DataFlow::instructionNode(ssa.(SsaExplicitWrite).getDefinition().getRhs())
+    }
 
-    /** Gets a use of this SSA variable. */
-    InstructionNode getAUse() { result = DataFlow::instructionNode(ssa.getVariable().getAUse()) }
+    /** Gets a use of this SSA definition. */
+    InstructionNode getAUse() {
+      exists(BasicBlock bb, int i |
+        result.asInstruction() = bb.getNode(i) and
+        SsaImpl::ssaDefReachesRead(ssa.getSourceVariable(), ssa, bb, i) and
+        SsaImpl::useAt(bb, i, ssa.getSourceVariable())
+      )
+    }
 
-    /** Gets the program variable corresponding to this SSA variable. */
+    /** Gets the program variable corresponding to this SSA definition. */
     SsaSourceVariable getSourceVariable() { result = ssa.getSourceVariable() }
 
-    /** Gets the unique definition of this SSA variable. */
+    /** Gets this SSA definition. */
     SsaDefinition getDefinition() { result = ssa }
 
-    override ControlFlow::Root getRoot() { result = ssa.getRoot() }
+    override ControlFlow::Root getRoot() { result = SsaImpl::getSsaDefinitionRoot(ssa) }
+
+    override BasicBlock getBasicBlock() { result = ssa.getBasicBlock() }
 
     override Type getType() { result = ssa.getSourceVariable().getType() }
 
@@ -732,7 +774,7 @@ module Public {
 
     UnusedParameterNode() {
       insn = IR::initParamInstruction(parm) and
-      not exists(SsaExplicitDefinition ssa | ssa.getInstruction() = insn)
+      not exists(SsaExplicitWrite ssa | ssa.getDefinition() = insn)
     }
 
     /** Gets the parameter this node initializes. */
@@ -745,10 +787,10 @@ module Public {
 
   /** A representation of a parameter initialization, defined in source via an SSA node. */
   class SsaParameterNode extends ParameterNode, SsaNode {
-    override SsaExplicitDefinition ssa;
+    override SsaParameterInit ssa;
     Parameter parm;
 
-    SsaParameterNode() { ssa.getInstruction() = IR::initParamInstruction(parm) }
+    SsaParameterNode() { ssa.getParameter() = parm }
 
     /** Gets the parameter this node initializes. */
     override Parameter asParameter() { result = parm }
@@ -976,9 +1018,18 @@ module Public {
     predicate reads(ValueEntity v) { insn.reads(v) }
 
     /**
+     * Holds if this data-flow node reads the value of SSA definition `def`.
+     */
+    predicate readsSsaDefinition(SsaDefinition def) {
+      exists(SsaNode ssa | ssa.getDefinition() = def and this = ssa.getAUse())
+    }
+
+    /**
+     * DEPRECATED: Use `readsSsaDefinition` instead.
+     *
      * Holds if this data-flow node reads the value of SSA variable `v`.
      */
-    predicate readsSsaVariable(SsaVariable v) { insn = v.getAUse() }
+    deprecated predicate readsSsaVariable(SsaVariable v) { this.readsSsaDefinition(v) }
 
     /**
      * Holds if this data-flow node reads the value of field `f` on the value of `base` or its

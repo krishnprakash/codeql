@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::{schema::Schema, Ast, Node, NodeContent, TreeId, CHILD_FIELD};
+use crate::{Ast, CHILD_FIELD, Node, NodeContent, TreeId, schema::Schema};
 
 #[derive(Clone, Copy)]
 struct TypeCheckContext<'a> {
@@ -124,7 +124,7 @@ const EMPTY_NODE_TYPES: &[crate::schema::NodeType] = &[];
 /// - `schema`: The AST schema to validate against.
 /// - `node`: The node being checked.
 /// - `expected`: The set of allowed types for this node, or `None` if type-checking is disabled.
-/// - `parent_field`: Optional tuple of (parent_kind, field_name) for context in error messages.
+/// - `parent_field`: Optional tuple of `(parent_kind, field_name)` for context in error messages.
 ///
 /// # Returns
 /// `Some(error_message)` if the node violates the schema (e.g., wrong kind, missing field declaration).
@@ -199,7 +199,7 @@ fn expected_for_field<'a>(
         .map(|v| v.as_slice())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn dump_node<Id: TreeId>(
     ast: &Ast<Id>,
     id: Id,
@@ -249,12 +249,11 @@ fn dump_node<Id: TreeId>(
         }
     }
 
-    if let Some(context) = type_check {
-        if let Some(err) =
+    if let Some(context) = type_check
+        && let Some(err) =
             type_error_for_node(context.schema, node, context.expected, context.parent_field)
-        {
-            write!(out, " <-- ERROR: {err}").unwrap();
-        }
+    {
+        write!(out, " <-- ERROR: {err}").unwrap();
     }
 
     writeln!(out).unwrap();
@@ -392,20 +391,20 @@ fn dump_node<Id: TreeId>(
             }
         });
         for &child_id in children {
-            if let Some(child) = ast.get_node(child_id) {
-                if child.is_named() {
-                    let external = is_external_child(node, child);
-                    dump_node(
-                        ast,
-                        child_id,
-                        source,
-                        options,
-                        indent + 1,
-                        child_type_check,
-                        external,
-                        out,
-                    );
-                }
+            if let Some(child) = ast.get_node(child_id)
+                && child.is_named()
+            {
+                let external = is_external_child(node, child);
+                dump_node(
+                    ast,
+                    child_id,
+                    source,
+                    options,
+                    indent + 1,
+                    child_type_check,
+                    external,
+                    out,
+                );
             }
         }
     }
@@ -455,12 +454,11 @@ fn dump_node_inline<Id: TreeId>(
         }
     }
 
-    if let Some(context) = type_check {
-        if let Some(err) =
+    if let Some(context) = type_check
+        && let Some(err) =
             type_error_for_node(context.schema, node, context.expected, context.parent_field)
-        {
-            write!(out, " <-- ERROR: {err}").unwrap();
-        }
+    {
+        write!(out, " <-- ERROR: {err}").unwrap();
     }
 
     writeln!(out).unwrap();
@@ -571,7 +569,7 @@ fn node_content<Id: TreeId>(node: &Node<Id>, source: &str) -> String {
         _ => {
             let range = node.byte_range();
             if range.start < source.len() && range.end <= source.len() {
-                source[range.start..range.end].to_string()
+                source[range].to_string()
             } else {
                 String::new()
             }
@@ -582,7 +580,7 @@ fn node_content<Id: TreeId>(node: &Node<Id>, source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeContent, OutputAst, Point, Range};
+    use crate::{OutputAst, Point, Range};
     use std::collections::BTreeMap;
 
     fn range(start: usize, end: usize) -> Range {

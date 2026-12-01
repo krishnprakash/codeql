@@ -4,6 +4,11 @@
 
 private import unified
 private import codeql.dataflow.internal.AccessPathSyntax
+private import codeql.unified.internal.typeinference.TypeInference as T
+private import codeql.unified.internal.typeinference.Type as Types
+private import codeql.unified.internal.StaticNameBinding as N
+private import codeql.unified.internal.dataflow.DataFlowCall
+private import codeql.unified.internal.dataflow.DataFlowNode
 
 extensible predicate legacySourceModel(
   string namespace, string type, boolean subtypes, string name, string signature, string ext,
@@ -29,7 +34,6 @@ private predicate modelContainsMethodName(string name) {
 }
 
 private predicate parsedRawMethodName(string rawName, string name, string argLabels) {
-  // NOTE: We only support method names at the moment, not property names like `String.count`.
   modelContainsMethodName(rawName) and
   exists(string regex |
     regex = "([^(]+)\\((.*)\\)" and
@@ -52,36 +56,74 @@ private string getQualifiedNameFromExpr(Expr e) {
   )
 }
 
+/** Holds if the argument at `index` of `call` has the given `label`, or `_` if positional. */
+private predicate callArgLabel(CallExpr call, int index, string label) {
+  exists(Argument arg |
+    arg = call.getAnArgument() and
+    index = arg.getParentIndex()
+  |
+    arg.isPositional() and
+    label = "_"
+    or
+    label = arg.getName()
+  )
+}
+
 private string getArgLabelsFromCall(CallExpr call) {
   result =
-    concat(Argument arg, string name, int group |
-      arg = call.getAnArgument() and
-      (
-        arg.isPositional() and
-        name = "_" and
-        group = 0
-        or
-        name = arg.getName() and
-        group = 1
-      )
+    concat(int index, string label | callArgLabel(call, index, label) | label + ":" order by index)
+}
+
+/**
+ * Gets the labels used to join `call` with selectors that have the method name `name`.
+ *
+ * This consists of the named argument labels, ignoring positional arguments and labels that are
+ * optional for some selector with the same method name. Since this discards some information,
+ * the full argument labels are checked after the join.
+ */
+bindingset[name]
+pragma[inline_late]
+private string getJoinLabelsFromCall(CallExpr call, string name) {
+  result =
+    concat(int index, string label |
+      callArgLabel(call, index, label) and
+      label != "_" and
+      not optionalArgLabel(name, label)
     |
-      name + ":" order by group, name
+      label + ":" order by index
     )
 }
 
+/**
+ * Holds if `call` is a method call with the given `name` and `argLabels`.
+ *
+ * A call to a setter method, such as `x[i]` in `x[i] = y`, passes the new value as an extra
+ * argument named `#newValue`, so models refer to it as e.g. `subscript(_:#newValue:)`.
+ */
 pragma[nomagic]
-private predicate methodCallSelector(CallExpr call, string name, string argLabels) {
-  name = getSimpleNameFromExpr(call.getCallee()) and
-  argLabels = getArgLabelsFromCall(call)
+private predicate methodCallSelector(
+  DataFlowCall call, string name, string joinLabels, string argLabels
+) {
+  exists(CallExpr e, string suffix |
+    e = call.getCallExpr() and
+    name = getSimpleNameFromExpr(e.getCallee()) and
+    name = any(Selector s).getName() and
+    (if e = call.asSetterCall() then suffix = "#newValue:" else suffix = "") and
+    joinLabels = getJoinLabelsFromCall(e, name) + suffix and
+    argLabels = getArgLabelsFromCall(e) + suffix
+  )
 }
 
 pragma[nomagic]
-private predicate constructorCallSelector(CallExpr call, string name, string argLabels) {
+private predicate constructorCallSelector(
+  CallExpr call, TypeSelector type, string joinLabels, string argLabels
+) {
   (
     if call.getCallee().(MemberAccessExpr).getMemberName() = "init"
-    then name = getQualifiedNameFromExpr(call.getCallee().(MemberAccessExpr).getBase())
-    else name = getQualifiedNameFromExpr(call.getCallee())
+    then type.getAStaticRef() = call.getCallee().(MemberAccessExpr).getBase()
+    else type.getAStaticRef() = call.getCallee()
   ) and
+  joinLabels = getJoinLabelsFromCall(call, "init") and
   argLabels = getArgLabelsFromCall(call)
 }
 
@@ -96,18 +138,16 @@ private predicate isSubclassOfType(ClassLikeDeclaration cls, string typeName) {
 
 private string getArgLabelsFromCallable(Callable callable) {
   result =
-    concat(Parameter param, string name, int group |
+    concat(Parameter param, string name |
       param.getParent() = callable and
       (
         param.isPositional() and
-        name = "_" and
-        group = 0
+        name = "_"
         or
-        name = param.getExternalName() and
-        group = 1
+        name = param.getExternalName()
       )
     |
-      name + ":" order by group, name
+      name + ":" order by param.getParentIndex()
     )
 }
 
@@ -123,8 +163,26 @@ private predicate callableSelector(
   )
 }
 
+/** Holds if `name` from a model refers to a property, such as `count` in `String.count`. */
+private predicate isRawPropertyName(string name) {
+  modelContainsMethodName(name) and
+  not name.contains("(")
+}
+
+/**
+ * Holds if `access` may be an access to the property `name`, and its base has the inferred
+ * type `baseType`.
+ */
+pragma[nomagic]
+private predicate propertyAccessSelector(MemberAccess access, T::Type baseType, string name) {
+  name = access.getMemberName() and
+  name = any(Selector s).getPropertyName() and
+  not access = any(CallExpr call).getCallee() and
+  baseType = T::inferBaseType(access)
+}
+
 private newtype TSelector =
-  MkSelector(string type, boolean subtypes, string name, string argLabels, string argTypes) {
+  MkCallSelector(string type, boolean subtypes, string name, string argLabels, string argTypes) {
     exists(string rawName |
       legacySourceModel(_, type, subtypes, rawName, argTypes, _, _, _, _)
       or
@@ -134,21 +192,85 @@ private newtype TSelector =
     |
       parsedRawMethodName(rawName, name, argLabels)
     )
+  } or
+  MkPropertySelector(string type, boolean subtypes, string name) {
+    (
+      legacySourceModel(_, type, subtypes, name, _, _, _, _, _)
+      or
+      legacySinkModel(_, type, subtypes, name, _, _, _, _, _)
+    ) and
+    isRawPropertyName(name)
   }
 
 /**
- * A tuple from a model that identifies call sites.
+ * Holds if the `n`th label in `selector` is `label`, with any `?` suffix removed, and
+ * `optional` indicates whether the label had a `?` suffix.
+ *
+ * For example, `init(contentsOf:encoding?:)` has the labels `contentsOf` and `encoding`,
+ * where the latter is optional.
+ */
+private predicate selectorLabel(Selector selector, int n, string label, boolean optional) {
+  exists(string rawLabel |
+    rawLabel = selector.getArgLabels().splitAt(":", n) and
+    rawLabel != ""
+  |
+    if rawLabel.endsWith("?")
+    then label = rawLabel.prefix(rawLabel.length() - 1) and optional = true
+    else (
+      label = rawLabel and optional = false
+    )
+  )
+}
+
+/** Holds if `label` is an optional named parameter of some selector with the method name `name`. */
+private predicate optionalArgLabel(string name, string label) {
+  exists(Selector selector |
+    name = selector.getName() and
+    selectorLabel(selector, _, label, true) and
+    label != "_"
+  )
+}
+
+/**
+ * Gets the named labels of `selector` that are not optional for any selector with the same
+ * method name. This is used to join with `getJoinLabelsFromCall`.
+ */
+private string getNamedJoinLabels(Selector selector) {
+  exists(string name |
+    name = selector.getName() and
+    result =
+      concat(int n, string label |
+        selectorLabel(selector, n, label, _) and
+        label != "_" and
+        not optionalArgLabel(name, label)
+      |
+        label + ":" order by n
+      )
+  )
+}
+
+/**
+ * A tuple from a model that identifies call sites, callables, or property accesses.
  */
 class Selector extends TSelector {
-  string getTypeString() { this = MkSelector(result, _, _, _, _) }
+  string getTypeString() {
+    this = MkCallSelector(result, _, _, _, _) or this = MkPropertySelector(result, _, _)
+  }
 
-  boolean getSubtypesFlag() { this = MkSelector(_, result, _, _, _) }
+  boolean getSubtypesFlag() {
+    this = MkCallSelector(_, result, _, _, _) or this = MkPropertySelector(_, result, _)
+  }
 
-  string getName() { this = MkSelector(_, _, result, _, _) }
+  string getName() {
+    this = MkCallSelector(_, _, result, _, _) or this = MkPropertySelector(_, _, result)
+  }
 
-  string getArgLabels() { this = MkSelector(_, _, _, result, _) }
+  /** Gets the property name, if this is a property selector. */
+  string getPropertyName() { this = MkPropertySelector(_, _, result) }
 
-  string getArgTypes() { this = MkSelector(_, _, _, _, result) }
+  string getArgLabels() { this = MkCallSelector(_, _, _, result, _) }
+
+  string getArgTypes() { this = MkCallSelector(_, _, _, _, result) }
 
   private string ppSubtypes() {
     if this.getSubtypesFlag() = true then result = "+" else result = ""
@@ -158,41 +280,173 @@ class Selector extends TSelector {
     result =
       this.getTypeString() + this.ppSubtypes() + "." + this.getName() + "(" + this.getArgLabels() +
         ")" + this.getArgTypes()
+    or
+    result = this.getTypeString() + this.ppSubtypes() + "." + this.getPropertyName()
   }
 
-  /** Holds if `name,argLabels` should be used to join with `methodCallSelector`. */
+  /** Holds if this selector has an optional argument, marked with a `?` suffix. */
+  predicate hasOptionalArgument() { selectorLabel(this, _, _, true) }
+
+  /**
+   * Gets a regular expression matching the argument labels of call sites matched by this
+   * selector, if it has optional arguments.
+   */
+  string getArgLabelsRegexp() {
+    this.hasOptionalArgument() and
+    result =
+      concat(int n, string label, boolean optional, string part |
+        selectorLabel(this, n, label, optional) and
+        if optional = true then part = "(" + label + ":)?" else part = label + ":"
+      |
+        part order by n
+      )
+  }
+
+  /** Holds if `argLabels` from a call site is matched by this selector. */
+  bindingset[this, argLabels]
+  pragma[inline_late]
+  private predicate matchesArgLabels(string argLabels) {
+    argLabels.regexpMatch(this.getArgLabelsRegexp())
+    or
+    not this.hasOptionalArgument() and
+    argLabels = this.getArgLabels()
+  }
+
+  /** Holds if `name,joinLabels` should be used to join with `methodCallSelector`. */
   pragma[nomagic]
-  private predicate matchesMethodCallSelector(string name, string argLabels) {
-    this = MkSelector(_, _, name, argLabels, _) and
-    name != "init"
+  private predicate matchesMethodCallSelector(string name, string joinLabels) {
+    this = MkCallSelector(_, _, name, _, _) and
+    name != "init" and
+    joinLabels = getNamedJoinLabels(this)
   }
 
-  /** Holds if `name,argLabels` should be used to join with `constructorCallSelector`. */
+  /** Holds if `type,joinLabels` should be used to join with `constructorCallSelector`. */
   pragma[nomagic]
-  private predicate matchesConstructorCallSelector(string name, string argLabels) {
-    this = MkSelector(name, _, "init", argLabels, _)
+  private predicate matchesConstructorCallSelector(string type, string joinLabels) {
+    this = MkCallSelector(type, _, "init", _, _) and
+    joinLabels = getNamedJoinLabels(this)
   }
 
-  predicate matchesCall(CallExpr call) {
-    exists(string name, string argLabels |
-      this.matchesMethodCallSelector(name, argLabels) and
-      methodCallSelector(call, name, argLabels)
+  predicate matchesCall(DataFlowCall call) {
+    exists(string nameOrType, string joinLabels, string argLabels |
+      this.matchesMethodCallSelector(nameOrType, joinLabels) and
+      methodCallSelector(call, nameOrType, joinLabels, argLabels)
       or
-      this.matchesConstructorCallSelector(name, argLabels) and
-      constructorCallSelector(call, name, argLabels)
+      this.matchesConstructorCallSelector(nameOrType, joinLabels) and
+      constructorCallSelector(call.asExplicitCall(), nameOrType, joinLabels, argLabels)
+    |
+      this.matchesArgLabels(argLabels)
     )
+  }
+
+  /**
+   * Gets the argument labels of this selector with any `?` suffixes removed.
+   *
+   * Callables must declare all parameters, including optional ones, so these are matched exactly
+   * against callables.
+   */
+  string getDeclaredArgLabels() {
+    this = MkCallSelector(_, _, _, _, _) and
+    result = concat(int n, string label | selectorLabel(this, n, label, _) | label + ":" order by n)
   }
 
   predicate matchesCallable(Callable callable) {
     exists(string type, string name, string argLabels |
       callableSelector(callable, type, name, argLabels) and
-      this = MkSelector(type, true, name, argLabels, _)
+      this = MkCallSelector(type, true, name, _, _) and
+      argLabels = this.getDeclaredArgLabels()
     )
   }
 
-  int getPositionalArity() { result = count(int n | this.getArgLabels().splitAt(":", n) = "_") }
+  /**
+   * Holds if `access` is an access to the property identified by this selector, as determined
+   * by the inferred type of its base.
+   */
+  predicate matchesPropertyAccess(MemberAccess access) {
+    exists(TypeSelector type, boolean subtypes, string name |
+      this = MkPropertySelector(type, subtypes, name) and
+      propertyAccessSelector(access, type.getAnInstanceType([false, subtypes]), name)
+    )
+  }
 
-  string getANamedArgument() { result = this.getArgLabels().splitAt(":") and result != "_" }
+  int getPositionalArity() { result = count(int n | selectorLabel(this, n, "_", _)) }
+
+  string getANamedArgument() { selectorLabel(this, _, result, _) and result != "_" }
+}
+
+/** Gets the `n`th `.`-separated component in the given `type` string. */
+pragma[nomagic]
+private string getTypeComponent(string type, int n) {
+  type = any(Selector s).getTypeString() and
+  result = type.splitAt(".", n)
+}
+
+/** Holds if the `n`th prefix of `type` is `prefix`, which itself consists of `qualifier` followed by a single `component`. */
+private predicate splitTypeString(
+  string type, int n, string qualifier, string component, string prefix
+) {
+  component = getTypeComponent(type, n) and
+  (
+    n = 0 and qualifier = "" and prefix = component
+    or
+    splitTypeString(type, n - 1, _, _, qualifier) and
+    prefix = qualifier + "." + component
+  )
+}
+
+pragma[nomagic]
+private string typeSelectorCons(string qualifier, string component) {
+  splitTypeString(_, _, qualifier, component, result)
+}
+
+/** A type, or prefix thereof, mentioned in a model. */
+class TypeSelector extends string {
+  TypeSelector() { splitTypeString(_, _, _, _, this) }
+
+  TypeSelector append(string component) { result = typeSelectorCons(this, component) }
+
+  TypeSelector getQualifier() { this = result.append(_) }
+
+  string getHead() { this = typeSelectorCons(_, result) }
+
+  /** Gets a static reference to this type. */
+  AstNode getAStaticRef() {
+    N::trackTypeSelector(this) = N::getNodeFromRef(result)
+    or
+    // When the class has a declaration in the database, such as a built-in or stub class in a test case,
+    // also include references to that class.
+    N::getStaticBindingTargetFromRef(result) = this.getDeclaration().getNameNode()
+  }
+
+  /** Gets the declaration of this type, if any. */
+  ClassLikeDeclaration getDeclaration() {
+    result.getQualifiedName() = this and not exists(result.getExtensionTarget())
+  }
+
+  /** Gets the declaration of a proper subtype of this type (not the type itself). */
+  ClassLikeDeclaration getASubtypeDeclaration() {
+    result.getABaseClass*().getABaseType().getType() = this.getAStaticRef()
+  }
+
+  /** Gets a `Type` corresponding to instances of this type. */
+  T::Type getAnInstanceType(boolean subtype) {
+    subtype = false and
+    (
+      result.(Types::ModelType).getTypeSelector() = this
+      or
+      result.asClass() = this.getDeclaration()
+    )
+    or
+    subtype = true and
+    result.asClass() = this.getASubtypeDeclaration()
+  }
+
+  /**
+   * Gets a call to the constructor of this type.
+   *
+   * Used as a seed for type inference for when the constructor itself is not in the database.
+   */
+  CallExpr getAConstructorCall() { constructorCallSelector(result, this, _, _) }
 }
 
 private predicate isAccessPath(string path) {
@@ -213,10 +467,10 @@ private import AccessPathOutput
  * Gets the input to `call` specified by `token`. Only singleton access paths are supported.
  */
 bindingset[call, token]
-private DataFlow::Node getSinkFromCall(CallExpr call, AccessPathToken token) {
+private DataFlow::Node getSinkFromCall(DataFlowCall call, AccessPathToken token) {
   token.getName() = "Argument" and
   exists(Argument arg |
-    arg = call.getAnArgument() and
+    arg = call.getCallExpr().getAnArgument() and
     result.asExpr() = arg.getValue()
   |
     arg.getPositionalIndex() = parseIntUnbounded(token.getAnArgument())
@@ -224,18 +478,23 @@ private DataFlow::Node getSinkFromCall(CallExpr call, AccessPathToken token) {
     arg.getName() + ":" = token.getAnArgument()
   )
   or
+  // The new value passed to a setter method, as the named argument `#newValue`
+  token.getName() = "Argument" and
+  token.getAnArgument() = "#newValue:" and
+  result.(BuilderNode).isSetterValueArgument(call)
+  or
   token.getName() = "Argument" and
   token.getAnArgument() = "self" and
-  result.isReceiverArgument(call)
+  result.(BuilderNode).isReceiverArgumentEx(call)
 }
 
 /**
  * Gets the output from `call` specified by `token`. Only singleton access paths are supported.
  */
 bindingset[call, token]
-private DataFlow::Node getSourceFromCall(CallExpr call, AccessPathToken token) {
+private DataFlow::Node getSourceFromCall(DataFlowCall call, AccessPathToken token) {
   token = "ReturnValue" and
-  result.asExpr() = call
+  result.asExpr() = call.asExplicitCall()
   or
   result = getSinkFromCall(call, token).getPostUpdateNode()
 }
@@ -269,27 +528,57 @@ private DataFlow::Node getSourceFromCallable(Callable callable, AccessPathToken 
   result.isReceiverParameter(callable)
 }
 
+/**
+ * Gets the source from the property `access` specified by `path`.
+ */
+bindingset[access, path]
+private DataFlow::Node getSourceFromPropertyAccess(MemberAccess access, AccessPath path) {
+  path = "" and
+  result.isResultValue(access)
+}
+
+/**
+ * Gets the sink from the property `access` specified by `path`.
+ */
+bindingset[access, path]
+private DataFlow::Node getSinkFromPropertyAccess(MemberAccess access, AccessPath path) {
+  path = "PostUpdate" and
+  (
+    // The value being assigned to the property, as in `x.prop = value`
+    result.isIncomingValue(access)
+    or
+    // The property value after being mutated in-place, as in `x.prop.append(value)`
+    result.isPostUpdate(access)
+  )
+}
+
 private predicate normalizedSourceModel(
   Selector selector, AccessPath output, string kind, string provenance
 ) {
-  exists(
-    string type, boolean subtypes, string rawName, string name, string argLabels, string argTypes
+  exists(string type, boolean subtypes, string rawName, string argTypes |
+    legacySourceModel(_, type, subtypes, rawName, argTypes, _, output, kind, provenance)
   |
-    legacySourceModel(_, type, subtypes, rawName, argTypes, _, output, kind, provenance) and
-    parsedRawMethodName(rawName, name, argLabels) and
-    selector = MkSelector(type, subtypes, name, argLabels, argTypes)
+    exists(string name, string argLabels |
+      parsedRawMethodName(rawName, name, argLabels) and
+      selector = MkCallSelector(type, subtypes, name, argLabels, argTypes)
+    )
+    or
+    selector = MkPropertySelector(type, subtypes, rawName)
   )
 }
 
 private predicate normalizedSinkModel(
   Selector selector, AccessPath output, string kind, string provenance
 ) {
-  exists(
-    string type, boolean subtypes, string rawName, string name, string argLabels, string argTypes
+  exists(string type, boolean subtypes, string rawName, string argTypes |
+    legacySinkModel(_, type, subtypes, rawName, argTypes, _, output, kind, provenance)
   |
-    legacySinkModel(_, type, subtypes, rawName, argTypes, _, output, kind, provenance) and
-    parsedRawMethodName(rawName, name, argLabels) and
-    selector = MkSelector(type, subtypes, name, argLabels, argTypes)
+    exists(string name, string argLabels |
+      parsedRawMethodName(rawName, name, argLabels) and
+      selector = MkCallSelector(type, subtypes, name, argLabels, argTypes)
+    )
+    or
+    selector = MkPropertySelector(type, subtypes, rawName)
   )
 }
 
@@ -301,7 +590,7 @@ predicate normalizedSummaryModel(
   |
     legacySummaryModel(_, type, subtypes, rawName, argTypes, _, input, output, kind, provenance) and
     parsedRawMethodName(rawName, name, argLabels) and
-    selector = MkSelector(type, subtypes, name, argLabels, argTypes)
+    selector = MkCallSelector(type, subtypes, name, argLabels, argTypes)
   )
 }
 
@@ -312,7 +601,7 @@ DataFlow::Node getASource(string kind, string provenance) {
   exists(Selector selector, AccessPath output |
     normalizedSourceModel(selector, output, kind, provenance)
   |
-    exists(CallExpr call |
+    exists(DataFlowCall call |
       selector.matchesCall(call) and
       result = getSourceFromCall(call, output)
     )
@@ -320,6 +609,11 @@ DataFlow::Node getASource(string kind, string provenance) {
     exists(Callable callable |
       selector.matchesCallable(callable) and
       result = getSourceFromCallable(callable, output)
+    )
+    or
+    exists(MemberAccess access |
+      selector.matchesPropertyAccess(access) and
+      result = getSourceFromPropertyAccess(access, output)
     )
   )
 }
@@ -331,7 +625,7 @@ DataFlow::Node getASink(string kind, string provenance) {
   exists(Selector selector, AccessPath input |
     normalizedSinkModel(selector, input, kind, provenance)
   |
-    exists(CallExpr call |
+    exists(DataFlowCall call |
       selector.matchesCall(call) and
       result = getSinkFromCall(call, input)
     )
@@ -339,6 +633,11 @@ DataFlow::Node getASink(string kind, string provenance) {
     exists(Callable callable |
       selector.matchesCallable(callable) and
       result = getSinkFromCallable(callable, input)
+    )
+    or
+    exists(MemberAccess access |
+      selector.matchesPropertyAccess(access) and
+      result = getSinkFromPropertyAccess(access, input)
     )
   )
 }

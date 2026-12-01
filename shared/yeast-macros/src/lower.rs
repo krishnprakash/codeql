@@ -1,15 +1,18 @@
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
-use quote::{quote, ToTokens};
+use quote::{ToTokens, quote, quote_spanned};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use syn::spanned::Spanned;
 
 use crate::ast::{
-    Alternative, Cardinality, Content, Field, Node, Pattern, Replacement, Rule, Template,
+    Alternative, Cardinality, Content, Field, Node, Pattern, QueryMatch, QueryMatchArm,
+    Replacement, Rule, Template,
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct LoweringContext<'a> {
     choice_alternative_scope: Option<ChoiceAlternativeScope<'a>>,
+    ctx: &'a Ident,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +48,133 @@ struct CaptureBinding {
     cardinality: Cardinality,
 }
 
+#[derive(Clone, Copy)]
+struct QueryMatchLoweringContext<'a> {
+    build_ctx: &'a Ident,
+    ctx: &'a Ident,
+    ast: &'a Ident,
+    ast_expr: &'a TokenStream,
+}
+
+impl QueryMatch {
+    pub(crate) fn lower(self, explicit_ctx: Option<Ident>) -> TokenStream {
+        let node_span = self.node.span();
+        let has_explicit_ctx = explicit_ctx.is_some();
+        let hygiene_span = explicit_ctx.as_ref().map_or(node_span, Ident::span);
+        let ctx = Ident::new("ctx", hygiene_span);
+        let ast = Ident::new("ast", hygiene_span);
+        let build_ctx = explicit_ctx.unwrap_or_else(|| ctx.clone());
+        let ast_expr = quote! { yeast::query::QueryTarget::query_ast(__node, &#build_ctx) };
+        let context = QueryMatchLoweringContext {
+            build_ctx: &build_ctx,
+            ctx: &ctx,
+            ast: &ast,
+            ast_expr: &ast_expr,
+        };
+        let fallback = if has_explicit_ctx {
+            quote! { ::core::panic!("no query arm matched") }
+        } else {
+            let node_ident = Ident::new("__node", Span::call_site());
+            let matched_node_ident = Ident::new("__matched_node", Span::call_site());
+            let panic = quote_spanned! {node_span=>
+                ::core::panic!(
+                    "no query arm matched node of kind `{}` in {}:{}:{}",
+                    #matched_node_ident.kind_name(),
+                    ::core::file!(),
+                    ::core::line!(),
+                    ::core::column!(),
+                )
+            };
+            quote! {
+                {
+                    let __ast = #ast_expr;
+                    let #matched_node_ident = __ast
+                        .get_node(#node_ident)
+                        .expect("query_match! node must exist in its AST");
+                    #panic
+                }
+            }
+        };
+        let matching = self
+            .arms
+            .into_iter()
+            .rev()
+            .fold(fallback, |fallback, arm| arm.lower(&fallback, context));
+
+        let node = self.node;
+        quote! {
+            {
+                let __node = #node;
+                #matching
+            }
+        }
+    }
+}
+
+impl QueryMatchArm {
+    fn lower(self, fallback: &TokenStream, context: QueryMatchLoweringContext<'_>) -> TokenStream {
+        let Self {
+            pattern,
+            guard,
+            body,
+        } = self;
+        let query = pattern.lower();
+        let captures_ident = Ident::new("__captures", Span::call_site());
+        let captures = pattern.captures();
+        let id_type = quote! { _ };
+        // Give guards and bodies independent bindings so either can consume a
+        // repeated capture without affecting the other.
+        let body_bindings = capture_bindings(captures.iter(), &id_type, &captures_ident);
+        let QueryMatchLoweringContext {
+            build_ctx,
+            ctx,
+            ast,
+            ast_expr,
+        } = context;
+        let guard = guard.map_or_else(
+            || quote! { true },
+            |guard| {
+                let guard_bindings = capture_bindings(captures.iter(), &id_type, &captures_ident);
+                let guard_values = Ident::new("__yeast_query_guard_values", Span::mixed_site());
+                quote! {
+                    {
+                        let #guard_values = (#ast_expr, &*#build_ctx.user_ctx);
+                        #(#guard_bindings)*
+                        #[allow(unused_variables)]
+                        let #ast = #guard_values.0;
+                        #[allow(unused_variables)]
+                        let #ctx = #guard_values.1;
+                        let __guard: bool = #guard;
+                        __guard
+                    }
+                }
+            },
+        );
+        let statements = &body.stmts;
+        let body = quote!({ #(#statements)* });
+
+        quote! {
+            {
+                let __query = #query;
+                let mut __captures = yeast::captures::Captures::new();
+                let __matched = {
+                    let __ast = #ast_expr;
+                    __query.do_match(__ast, __node, &mut __captures)
+                };
+                if __matched && #guard {
+                    #(#body_bindings)*
+                    #[allow(unreachable_code)]
+                    {
+                        #body
+                    }
+                } else {
+                    #fallback
+                }
+            }
+        }
+    }
+}
+
 impl Rule {
     pub(crate) fn lower(&self) -> TokenStream {
         let query = self.pattern.lower();
@@ -58,23 +188,23 @@ impl Rule {
         let captures_ident = Ident::new("__captures", Span::call_site());
         let translated_captures_ident = Ident::new("__translated_captures", Span::call_site());
         let guard_bindings =
-            capture_bindings(captures.iter(), quote! { yeast::Id }, &captures_ident);
+            capture_bindings(captures.iter(), &quote! { yeast::Id }, &captures_ident);
         let raw_bindings = capture_bindings(
             raw_captures.into_iter(),
-            quote! { yeast::Id },
+            &quote! { yeast::Id },
             &captures_ident,
         );
         let translated_bindings = capture_bindings(
             translated_captures.into_iter(),
-            quote! { yeast::OutputId },
+            &quote! { yeast::OutputId },
             &translated_captures_ident,
         );
-        let replacement = self.replacement.lower();
+        let ctx = Ident::new("ctx", Span::call_site());
+        let replacement = self.replacement.lower(&ctx);
         let guard = self
             .guard
             .clone()
             .unwrap_or_else(|| syn::parse_quote!(true));
-        let ctx = Ident::new("ctx", Span::call_site());
 
         quote! {
             {
@@ -105,16 +235,16 @@ impl Rule {
 }
 
 impl Replacement {
-    fn lower(&self) -> TokenStream {
+    fn lower(&self, ctx: &Ident) -> TokenStream {
         match self {
-            Replacement::Templates(templates) => Template::lower_list(templates),
+            Replacement::Templates(templates) => Template::lower_list(templates, ctx),
             Replacement::Rust { body, .. } => {
                 let body = rust_block(body);
                 quote! {
                     let __value = ::std::iter::IntoIterator::into_iter(#body)
                         .collect::<Vec<_>>();
                     let mut __ids: Vec<yeast::OutputId> = Vec::new();
-                    ctx.extend_field_ids(__value, &mut __ids);
+                    #ctx.extend_field_ids(__value, &mut __ids);
                     __ids
                 }
             }
@@ -278,26 +408,29 @@ fn combine_cardinality(parent: Cardinality, child: Cardinality) -> Cardinality {
 
 fn capture_bindings<'a>(
     captures: impl Iterator<Item = &'a CaptureBinding>,
-    id_type: TokenStream,
+    id_type: &TokenStream,
     captures_ident: &Ident,
 ) -> Vec<TokenStream> {
     captures
         .map(|capture| {
             let name_string = capture.name.to_string();
-            let name = Ident::new(&name_string, Span::call_site());
+            let name = &capture.name;
             match (capture.cardinality.multiple, capture.cardinality.required) {
                 (true, _) => {
                     quote! {
+                        #[allow(unused_variables)]
                         let #name: Vec<#id_type> = #captures_ident.get_all(#name_string);
                     }
                 }
                 (false, false) => {
                     quote! {
+                        #[allow(unused_variables)]
                         let #name: Option<#id_type> = #captures_ident.get_opt(#name_string);
                     }
                 }
                 (false, true) => {
                     quote! {
+                        #[allow(unused_variables)]
                         let #name: #id_type = #captures_ident.get_var(#name_string).unwrap();
                     }
                 }
@@ -307,15 +440,23 @@ fn capture_bindings<'a>(
 }
 
 impl Template {
-    pub(crate) fn lower_root(&self) -> TokenStream {
+    pub(crate) fn lower_root(&self, ctx: &Ident) -> TokenStream {
+        let context = LoweringContext {
+            choice_alternative_scope: None,
+            ctx,
+        };
         match self {
-            Template::Choice(alternatives) => Self::lower_choice(alternatives),
-            _ => self.lower_single(LoweringContext::default()),
+            Template::Choice(alternatives) => Self::lower_choice(alternatives, context),
+            _ => self.lower_single(context),
         }
     }
 
-    pub(crate) fn lower_list(templates: &[Self]) -> TokenStream {
-        let context = LoweringContext::default();
+    pub(crate) fn lower_list(templates: &[Self], ctx: &Ident) -> TokenStream {
+        let context = LoweringContext {
+            choice_alternative_scope: None,
+            ctx,
+        };
+        let ctx = context.ctx;
         let items = templates
             .iter()
             .map(|template| match template {
@@ -328,15 +469,16 @@ impl Template {
                     let block = rust_block(block);
                     isolated_interpolation(
                         uses_ctx,
-                        quote! {
+                        ctx,
+                        &quote! {
                             let __value = ::std::iter::IntoIterator::into_iter(#block)
                                 .collect::<Vec<_>>();
-                            ctx.extend_field_ids(__value, &mut __nodes);
+                            #ctx.extend_field_ids(__value, &mut __nodes);
                         },
                     )
                 }
                 Template::Choice(alternatives) => {
-                    let pick = Self::lower_choice(alternatives);
+                    let pick = Self::lower_choice(alternatives, context);
                     quote! {
                         if let ::std::option::Option::Some(__id) = #pick {
                             __nodes.push(__id);
@@ -356,6 +498,7 @@ impl Template {
     }
 
     fn lower_single(&self, context: LoweringContext<'_>) -> TokenStream {
+        let ctx = context.ctx;
         match self {
             Template::Node(node) => node.lower(context),
             Template::Splice(block) => {
@@ -363,7 +506,8 @@ impl Template {
                 let block = rust_block(block);
                 isolated_interpolation(
                     uses_ctx,
-                    quote! {
+                    ctx,
+                    &quote! {
                         ::std::convert::Into::<yeast::OutputId>::into(#block)
                     },
                 )
@@ -374,22 +518,27 @@ impl Template {
         }
     }
 
-    fn lower_choice(alternatives: &[Alternative]) -> TokenStream {
+    fn lower_choice(alternatives: &[Alternative], context: LoweringContext<'_>) -> TokenStream {
         let pick = alternatives.iter().rev().fold(
             quote! { ::std::option::Option::None },
-            |fallback, alternative| alternative.lower_candidate(fallback),
+            |fallback, alternative| alternative.lower_candidate(&fallback, context),
         );
         quote! {{ #pick }}
     }
 }
 
 impl Alternative {
-    fn lower_candidate(&self, fallback: TokenStream) -> TokenStream {
+    fn lower_candidate(
+        &self,
+        fallback: &TokenStream,
+        parent_context: LoweringContext<'_>,
+    ) -> TokenStream {
         let interpolations = RefCell::new(Vec::new());
         let context = LoweringContext {
             choice_alternative_scope: Some(ChoiceAlternativeScope {
                 interpolations: &interpolations,
             }),
+            ctx: parent_context.ctx,
         };
         let value = self.template.lower_single(context);
         let interpolations = interpolations.into_inner();
@@ -455,8 +604,9 @@ impl Alternative {
 }
 
 impl Node {
+    #[allow(clippy::too_many_lines)]
     fn lower(&self, context: LoweringContext<'_>) -> TokenStream {
-        let ctx = Ident::new("ctx", Span::call_site());
+        let ctx = context.ctx;
         let kind_str = self.kind.to_string();
 
         let node_init = if let Some(content) = &self.content {
@@ -470,7 +620,8 @@ impl Node {
                         let source_range = fresh_prepared_ident("source_range");
                         let expression = isolated_interpolation(
                             uses_ctx,
-                            quote! {
+                            ctx,
+                            &quote! {
                                 let __expr = #block;
                                 yeast::MaybeYeastValue::maybe_yeast_value(&__expr).map(
                                     |__value_ref| {
@@ -506,7 +657,8 @@ impl Node {
                     } else {
                         isolated_interpolation(
                             uses_ctx,
-                            quote! {
+                            ctx,
+                            &quote! {
                                 let __expr = #block;
                                 let __value =
                                     yeast::YeastDisplay::yeast_to_string(&__expr, &#ctx);
@@ -542,10 +694,15 @@ impl Node {
                     let block = rust_block(block);
                     stmts.push(isolated_interpolation(
                         uses_ctx,
-                        quote! {
+                        ctx,
+                        &quote! {
                             let __value = ::std::iter::IntoIterator::into_iter(#block)
                                 .collect::<Vec<_>>();
-                            #ctx.extend_location_ranges(__value, &mut __location_ranges);
+                            __location_ranges.extend(
+                                __value
+                                    .into_iter()
+                                    .filter_map(|__source| #ctx.location_source_range(__source)),
+                            );
                         },
                     ));
                 }
@@ -566,7 +723,8 @@ impl Node {
                             let block = rust_block(block);
                             let interpolation = isolated_interpolation(
                                 uses_ctx,
-                                quote! {
+                                ctx,
+                                &quote! {
                                     let __value = ::std::iter::IntoIterator::into_iter(#block)
                                         .collect::<Vec<_>>();
                                     #ctx.extend_field_ids(__value, &mut #temp);
@@ -583,7 +741,7 @@ impl Node {
                             });
                         }
                         Template::Choice(alternatives) => {
-                            let pick = Template::lower_choice(alternatives);
+                            let pick = Template::lower_choice(alternatives, context);
                             stmts.push(quote! {
                                 let #temp: ::std::option::Option<yeast::OutputId> = #pick;
                             });
@@ -638,12 +796,12 @@ fn rust_block(block: &syn::Block) -> TokenStream {
     quote!({ #(#statements)* })
 }
 
-fn isolated_interpolation(uses_ctx: bool, body: TokenStream) -> TokenStream {
+fn isolated_interpolation(uses_ctx: bool, ctx: &Ident, body: &TokenStream) -> TokenStream {
     if uses_ctx {
         quote! {{
-            let __saved_user_ctx = (*ctx.user_ctx).clone();
+            let __saved_user_ctx = (*#ctx.user_ctx).clone();
             let __result = { #body };
-            *ctx.user_ctx = __saved_user_ctx;
+            *#ctx.user_ctx = __saved_user_ctx;
             __result
         }}
     } else {

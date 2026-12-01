@@ -50,6 +50,52 @@ pub fn query(input: TokenStream) -> TokenStream {
     }
 }
 
+#[doc(hidden)]
+#[proc_macro]
+pub fn query_match_with_schema(input: TokenStream) -> TokenStream {
+    let input2: TokenStream2 = input.into();
+    match parse::parse_query_match_with_schema_top(input2) {
+        Ok(output) => output.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn query_match_with_schema_and_context(input: TokenStream) -> TokenStream {
+    let input2: TokenStream2 = input.into();
+    match parse::parse_query_match_with_schema_and_context_top(input2) {
+        Ok(output) => output.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Declare a matcher namespace for one AST schema.
+///
+/// ```ignore
+/// yeast::query_match_schema! {
+///     swift_input,
+///     "swift_node_types.yml",
+/// }
+///
+/// use swift_input::{query_match, query_match_with_context};
+///
+/// yeast::query_match_schema! {
+///     swift_output,
+///     "ast_types.yml",
+/// }
+///
+/// use swift_output::query_match as output_query_match;
+/// ```
+#[proc_macro]
+pub fn query_match_schema(input: TokenStream) -> TokenStream {
+    let input2: TokenStream2 = input.into();
+    match parse::parse_query_match_schema_top(input2) {
+        Ok(output) => output.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 /// Build a single AST node from a template, returning its `OutputId`.
 ///
 /// A top-level choice returns `Option<OutputId>`.
@@ -104,34 +150,44 @@ pub fn query(input: TokenStream) -> TokenStream {
 /// top-level choice passed to `tree!` returns `Option<OutputId>`; ordinary
 /// templates continue to return `OutputId`.
 ///
-/// Uses the `BuildCtx` binding named `ctx` from the surrounding scope:
-///
-/// ```text
-/// tree!((kind ...))
-/// ```
+#[doc(hidden)]
 #[proc_macro]
-pub fn tree(input: TokenStream) -> TokenStream {
+pub fn tree_with_schema(input: TokenStream) -> TokenStream {
     let input2: TokenStream2 = input.into();
-    match parse::parse_tree_top(input2) {
+    match parse::parse_tree_with_schema_top(input2) {
         Ok(output) => output.into(),
         Err(err) => err.to_compile_error().into(),
     }
 }
 
-/// Build a list of AST nodes from a template, returning `Vec<OutputId>`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn trees_with_schema(input: TokenStream) -> TokenStream {
+    let input2: TokenStream2 = input.into();
+    match parse::parse_trees_with_schema_top(input2) {
+        Ok(output) => output.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Declare an output-schema namespace with importable `tree!`, `trees!`,
+/// `tree_with_context!`, and `trees_with_context!` wrappers and the schema
+/// contents.
 ///
-/// Like `tree!` but returns `Vec<OutputId>` and supports multiple top-level
-/// elements. All syntax from `tree!` is available.
+/// ```ignore
+/// yeast::tree_schema! {
+///     swift_tree,
+///     "ast_types.yml",
+/// }
 ///
-/// Uses the `BuildCtx` binding named `ctx` from the surrounding scope:
-///
-/// ```text
-/// trees!((node1 ...) (node2 ...))
+/// use swift_tree::{
+///     tree, tree_with_context, trees, trees_with_context, SCHEMA,
+/// };
 /// ```
 #[proc_macro]
-pub fn trees(input: TokenStream) -> TokenStream {
+pub fn tree_schema(input: TokenStream) -> TokenStream {
     let input2: TokenStream2 = input.into();
-    match parse::parse_trees_top(input2) {
+    match parse::parse_tree_schema_top(input2) {
         Ok(output) => output.into(),
         Err(err) => err.to_compile_error().into(),
     }

@@ -1,5 +1,25 @@
+use std::mem;
+
 use codeql_extractor::extractor::desugaring;
-use yeast::{tree, ConcreteDesugarer, DesugaringConfig, Rule};
+use std::cell::RefCell;
+use std::rc::Rc;
+use yeast::{DesugaringConfig, Rule};
+
+yeast::tree_schema! {
+    swift_tree,
+    "ast_types.yml",
+}
+
+use swift_tree::tree;
+
+yeast::query_match_schema! {
+    swift_output_query,
+    "ast_types.yml",
+}
+
+use swift_output_query::query_match as output_query_match;
+
+const STRING_VALUE_TABLE: &str = "unified_string_literal_interpreted";
 
 /// User context propagated from outer rules down to the inner rules that
 /// emit the corresponding output declarations, so that each emitted node
@@ -38,6 +58,39 @@ struct SwiftContext {
     /// True while translating a pattern. Optional chaining in this context is
     /// represented as an `Optional.some` call rather than being unwrapped.
     in_pattern: bool,
+    /// True when a conditional compilation block should be translated into an
+    /// if expression.
+    conditional_compilation_as_expr: bool,
+    /// When iterating over the clauses of a conditional compilation block, this
+    /// holds the tail of the clauses that have already been translated.
+    conditional_compilation_tail: Option<yeast::OutputId>,
+    /// True when translating the `ifConfigDecl` / `ifConfigClause`s of a
+    /// postfix conditional compilation expression.
+    in_postfix_conditional_compilation: bool,
+    /// When translating the body of a postfix conditional compilation clause,
+    /// holds the leading baseless `memberAccessExpr` that should receive
+    /// `#base` as its receiver.
+    postfix_conditional_leading_expr: Option<yeast::Id>,
+    /// The enclosing `subscriptDecl`, set while translating its accessor
+    /// block so the inner `accessorDecl` rule emits `subscript` methods
+    /// rather than property accessors, and while translating its parameters,
+    /// since unlike function parameters, a subscript parameter with a single
+    /// name has no argument label. It is cleared when translating accessor
+    /// bodies.
+    subscript: Option<SubscriptContext>,
+    /// Interpreted values keyed by their output string literal.
+    interpreted_strings: Rc<RefCell<Vec<(yeast::OutputId, String)>>>,
+}
+
+/// The parts of a `subscriptDecl` shared by its getter and setter. These are
+/// kept untranslated so that each emitted method gets its own copy.
+#[derive(Clone)]
+struct SubscriptContext {
+    keyword: yeast::Id,
+    modifiers: Vec<yeast::Id>,
+    type_params: Vec<yeast::Id>,
+    params: Vec<yeast::Id>,
+    return_type: yeast::Id,
 }
 
 impl SwiftContext {
@@ -55,18 +108,39 @@ impl SwiftContext {
     /// interpolations additionally restore the context after evaluation,
     /// preventing mutations from leaking into sibling fields.
     fn reset(&mut self) {
+        let interpreted_strings = Rc::clone(&self.interpreted_strings);
         *self = SwiftContext::default();
+        self.interpreted_strings = interpreted_strings;
     }
+}
+
+fn make_string_literal(
+    ctx: &mut yeast::build::BuildCtx<'_, SwiftContext>,
+    source: yeast::Id,
+) -> yeast::OutputId {
+    let raw = ctx.source_text(source);
+    let interpreted = raw
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(&raw)
+        .to_string();
+    let literal = tree!((string_literal #{source}));
+    ctx.interpreted_strings
+        .borrow_mut()
+        .push((literal, interpreted));
+    literal
 }
 
 fn implicit_parameterless_initializer(
     ctx: &mut yeast::build::BuildCtx<'_, SwiftContext>,
     members: &[yeast::OutputId],
 ) -> Option<yeast::OutputId> {
-    let has_explicit_initializer = members.iter().any(|member| {
-        ctx.output
-            .get_node(*member)
-            .is_some_and(|node| node.kind_name() == "constructor_declaration")
+    let has_explicit_initializer = members.iter().copied().any(|member| {
+        output_query_match!(
+            member,
+            (constructor_declaration) => { true },
+            _ => { false },
+        )
     });
     (!has_explicit_initializer).then(|| {
         tree!((constructor_declaration
@@ -140,6 +214,141 @@ fn member_chain(
     )
 }
 
+/// The accessor-specific parts of a subscript getter or setter.
+struct SubscriptAccessor {
+    /// Modifiers written on the accessor itself, such as `nonmutating`.
+    modifiers: Vec<yeast::OutputId>,
+    /// For a setter, the explicit name of its new-value parameter (the `v` in
+    /// `set(v) { ... }`), if any, and the token at which to locate an implicit
+    /// `newValue`.
+    new_value_param: Option<(Option<yeast::Id>, yeast::Id)>,
+    /// The raw accessor body, if any.
+    body: Option<yeast::Id>,
+}
+
+/// Emit a `function_declaration` named `subscript` for one accessor of a
+/// subscript. The shared parts of the subscript (modifiers, generic and value
+/// parameters and the element type) are translated afresh for each accessor,
+/// so a getter/setter pair each get their own copy. A setter takes the new
+/// value as an extra trailing parameter named `#newValue` and has no return
+/// type.
+fn subscript_method(
+    ctx: &mut yeast::build::BuildCtx<'_, SwiftContext>,
+    sub: SubscriptContext,
+    accessor: SubscriptAccessor,
+) -> yeast::OutputId {
+    let is_chained = ctx.is_chained;
+    let sub_ctx = sub.clone();
+    let (mods, type_params, params, element_type, body) = ctx.scoped(|ctx| {
+        ctx.reset();
+        let mods = ctx.translate(sub.modifiers);
+        let type_params = ctx.translate(sub.type_params);
+        let element_type = ctx.translate(sub.return_type).into_iter().next();
+        let body = ctx.translate(accessor.body).into_iter().next();
+        ctx.subscript = Some(sub_ctx);
+        let params = ctx.translate(sub.params);
+        (mods, type_params, params, element_type, body)
+    });
+    let body = body.unwrap_or_else(|| tree!((block)));
+    let kw = sub.keyword;
+    if let Some((param_name, spec)) = accessor.new_value_param {
+        let implicit_param_name = param_name.is_none().then_some("newValue");
+        tree!((function_declaration
+            modifier: {mods}
+            modifier: {accessor.modifiers}
+            modifier: [(modifier "chained_declaration") if { is_chained }]
+            name_node: (identifier #{kw})
+            type_parameter: {type_params}
+            parameter: {params}
+            // The new value is passed as a named parameter with the reserved
+            // external name `#newValue`, so it can't clash with the index
+            // parameters (including omitted defaults).
+            parameter: [
+                (parameter
+                    external_name_node: (identifier "#newValue" location: {spec})
+                    pattern: (identifier #{param_name})
+                    type: {element_type}
+                    location: {param_name})
+                (parameter
+                    modifier: (modifier "generated")
+                    external_name_node: (identifier "#newValue" location: {spec})
+                    pattern: (identifier #{implicit_param_name} location: {spec})
+                    type: {element_type}
+                    location: {spec})
+            ]
+            body: {body}))
+    } else {
+        tree!((function_declaration
+            modifier: {mods}
+            modifier: {accessor.modifiers}
+            modifier: [(modifier "chained_declaration") if { is_chained }]
+            name_node: (identifier #{kw})
+            type_parameter: {type_params}
+            parameter: {params}
+            return_type: {element_type}
+            body: {body}))
+    }
+}
+
+/// Get the first input child in `field` of `node`, or `None` if the field is
+/// absent or empty.
+fn input_child(
+    ctx: &yeast::build::BuildCtx<'_, SwiftContext>,
+    node: yeast::Id,
+    field: &str,
+) -> Option<yeast::Id> {
+    let field = ctx.ast().field_id_for_name(field)?;
+    ctx.ast()
+        .get_node(node)?
+        .field_children(field)
+        .first()
+        .copied()
+}
+
+/// Find the leading baseless `memberAccessExpr` (`.member`) in a postfix
+/// conditional compilation clause body. Returns `None` if the clause starts
+/// with a baseless `postfixIfConfigExpr` instead.
+fn find_leading_member_access(
+    ctx: &yeast::build::BuildCtx<'_, SwiftContext>,
+    mut node: yeast::Id,
+) -> Option<yeast::Id> {
+    loop {
+        let kind = ctx.ast().get_node(node).expect("postfix node").kind_name();
+        // Since a postfix `#if` body starts with `.` or `#if`, walking the
+        // postfix spine reaches the leading `.member` or baseless `#if`.
+        let field = match kind {
+            "memberAccessExpr" | "postfixIfConfigExpr" => "base",
+            "functionCallExpr" | "subscriptCallExpr" => "calledExpression",
+            _ => "expression",
+        };
+        let Some(child) = input_child(ctx, node, field) else {
+            return (kind == "memberAccessExpr").then_some(node);
+        };
+        node = child;
+    }
+}
+
+/// Translate a conditional compilation clause body into a `block`.
+fn conditional_compilation_body(
+    ctx: &mut yeast::build::BuildCtx<'_, SwiftContext>,
+    is_postfix: bool,
+    items: Vec<yeast::Id>,
+) -> yeast::OutputId {
+    if !is_postfix {
+        tree!((block stmt: {items}))
+    } else if let Some(&suffix) = items.first() {
+        ctx.postfix_conditional_leading_expr = find_leading_member_access(ctx, suffix);
+        let statements = ctx.translate(items);
+        ctx.postfix_conditional_leading_expr = None;
+        tree!((block stmt: {statements}))
+    } else {
+        // An empty clause in a postfix `#if` evaluates to `#base`.
+        let end = ctx.source_range.map(yeast::Range::empty_at_end);
+        tree!((block stmt: (identifier "#base" location: {end}) location: {end}))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn translation_rules() -> Vec<Rule<SwiftContext>> {
     yeast::rules! {
         input: "swift_node_types.yml",
@@ -163,6 +372,14 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         // but a single wrapped `variableDecl` can translate to *several*
         // declarations (`let x = 1, y = 2`), so the wrapped node is captured with
         // `_*` and the result annotated `stmt*` to splice all of them.
+        rule!(
+            (codeBlockItem item: (ifConfigDecl) @@item)
+            =>
+            stmt* {
+                ctx.conditional_compilation_as_expr = true;
+                ctx.translate(item)
+            }
+        ),
         rule!((codeBlockItem item: _* @item) => stmt* { item }),
         // ---- Literals ----
         // swift-syntax does not distinguish the lexical integer/string forms
@@ -180,20 +397,26 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         rule!((nilLiteralExpr) @@node => expr {
             tree!((builtin_expr #{node}))
         }),
-        rule!((simpleStringLiteralExpr) @@node => (string_literal #{node})),
+        rule!((simpleStringLiteralExpr) @@node => expr {
+            make_string_literal(&mut ctx, node)
+        }),
         // String literal with a single constant segment (for some reason not typed as simpleStringLiteralExpr)
         rule!(
             (stringLiteralExpr segments: (stringSegment) segments: _* @@rest) @@node
             where rest.is_empty()
             =>
-            (string_literal #{node})
+            expr {
+                make_string_literal(&mut ctx, node)
+            }
         ),
         rule!(
             (stringLiteralExpr segments: _* @segments)
             =>
             (string_interpolation_expr element: {segments})
         ),
-        rule!((stringSegment content: @@content) => (string_literal #{content})),
+        rule!((stringSegment content: @@content) => expr {
+            make_string_literal(&mut ctx, content)
+        }),
         rule!(
             (expressionSegment expressions: _* @expressions)
             =>
@@ -390,11 +613,96 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
                             value: {ctx.reset(); val})
                     ));
                 }
-                for acc in accessors.into_iter() {
+                for acc in accessors {
                     ctx.is_chained = !result.is_empty();
                     result.extend(ctx.translate(acc));
                 }
                 result
+            }
+        ),
+        // ---- Subscripts ----
+        // A subscript declaration becomes a `function_declaration` named
+        // `subscript` for its getter and, if it has a setter, another one for
+        // the setter, which is identified by its `#newValue` parameter.
+        // A subscript with an explicit accessor block publishes its shared parts
+        // in `ctx` and lets the `accessorDecl` rule below emit one method per
+        // accessor; each one after the first is tagged `chained_declaration`.
+        rule!(
+            (subscriptDecl
+                modifiers: _* @@mods
+                subscriptKeyword: @@kw
+                genericParameterClause: (genericParameterClause parameters: _* @@type_params)?
+                parameterClause: (functionParameterClause parameters: _* @@params)
+                returnClause: (returnClause type: @@ret)
+                accessorBlock: (accessorBlock accessors: (accessorDecl)+ @@accessors))
+            =>
+            member* {
+                ctx.subscript = Some(SubscriptContext {
+                    keyword: kw,
+                    modifiers: mods,
+                    type_params,
+                    params,
+                    return_type: ret,
+                });
+                accessors
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(i, acc)| {
+                        ctx.is_chained = i > 0;
+                        ctx.translate(acc)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        ),
+        // A subscript with a getter-only body (`subscript(i: Int) -> T { … }`).
+        rule!(
+            (subscriptDecl
+                modifiers: _* @@mods
+                subscriptKeyword: @@kw
+                genericParameterClause: (genericParameterClause parameters: _* @@type_params)?
+                parameterClause: (functionParameterClause parameters: _* @@params)
+                returnClause: (returnClause type: @@ret)
+                accessorBlock: _? @@body)
+            =>
+            function_declaration {
+                let sub = SubscriptContext {
+                    keyword: kw,
+                    modifiers: mods,
+                    type_params,
+                    params,
+                    return_type: ret,
+                };
+                ctx.is_chained = false;
+                subscript_method(&mut ctx, sub, SubscriptAccessor {
+                    modifiers: Vec::new(),
+                    new_value_param: None,
+                    body,
+                })
+            }
+        ),
+        // An accessor of a subscript (see above). Accessor kinds other than
+        // `get` and `set` (such as `_modify`) are not supported.
+        rule!(
+            (accessorDecl
+                modifiers: _* @acc_mods
+                accessorSpecifier: @@spec
+                parameters: (accessorParameters name: @@param_name)?
+                body: _? @@body)
+            where ctx.subscript.is_some()
+            =>
+            member {
+                let sub = ctx.subscript.clone().expect("checked by guard");
+                let spec_text = ctx.source_text(spec);
+                if spec_text == "get" || spec_text == "set" {
+                    let new_value_param = (spec_text == "set").then_some((param_name, spec));
+                    subscript_method(&mut ctx, sub, SubscriptAccessor {
+                        modifiers: acc_mods,
+                        new_value_param,
+                        body,
+                    })
+                } else {
+                    tree!((unsupported_node ""))
+                }
             }
         ),
         // Each `accessorDecl` becomes an `accessor_declaration`, reading the
@@ -666,6 +974,25 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
                 return_type: {ret}
                 body: (block))
         ),
+        // A subscript parameter with a single name has no argument label
+        // (`subscript(i: Int)` is called as `x[0]`). It is translated in a reset
+        // context so its type and default value are not affected.
+        rule!(
+            (functionParameter
+                firstName: @@first
+                secondName: _? @@second
+                type: @@ty
+                defaultValue: (initializerClause value: @@val)?)
+            where ctx.subscript.is_some() && second.is_none()
+            =>
+            parameter {
+                ctx.reset();
+                tree!((parameter
+                    pattern: {parameter_pattern(&mut ctx, first)}
+                    type: {ty}
+                    default: {val}))
+            }
+        ),
         // A function parameter. With two names (`firstName`+`secondName`) the
         // first is the external argument label and the second the internal name;
         // with one name it is both the external and internal name.
@@ -807,10 +1134,20 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
             =>
             (member_access_expr base: {base} member_name_node: (identifier #{member}))
         ),
+        // A member access without a base: `.member`. These can occur in two
+        // contexts:
+        // - Inside a postfix `#if` expression, `base #if COND .member() #endif`,
+        //   it denotes conditional acces on the `#if`'s base.
+        // - Otherwise, it denotes a member access with an inferred base type.
         rule!(
-            (memberAccessExpr period: @@dot declName: (declReferenceExpr baseName: @@member))
+            (memberAccessExpr period: @@dot declName: (declReferenceExpr baseName: @@member)) @@node
             =>
-            (member_access_expr base: (inferred_type_expr #{dot}) member_name_node: (identifier #{member}))
+            (member_access_expr
+                base: [
+                    (identifier "#base") if { ctx.postfix_conditional_leading_expr == Some(node) }
+                    (inferred_type_expr #{dot})
+                ]
+                member_name_node: (identifier #{member}))
         ),
         // Control transfer, one rule per keyword. `return` carries an optional
         // value; `break` / `continue` an optional target label; `throw` its
@@ -818,6 +1155,7 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         rule!((returnStmt expression: _? @val) => (return_expr value: {val})),
         rule!((breakStmt label: _? @@lbl) => (break_expr label_name_node: [(identifier #{lbl})])),
         rule!((continueStmt label: _? @@lbl) => (continue_expr label_name_node: [(identifier #{lbl})])),
+        rule!((fallThroughStmt) => (fallthrough_stmt)),
         rule!((throwStmt expression: @val) => (throw_expr value: {val})),
         // ---- Closures ----
         // A closure (`{ (x: Int) -> Int in … }`) becomes a `function_expr`. The
@@ -876,6 +1214,111 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
             (closureShorthandParameter name: @@name)
             =>
             (parameter pattern: {parameter_pattern(&mut ctx, name)})
+        ),
+        // ---- Conditional compilation blocks ----
+        // Conditional compilation blocks (`#if … #elseif … #else … #endif`) are
+        // represented with a `ifConfigDecl` node for the entire block and an
+        // `ifConfigClause` for each branch.
+
+        // When a conditional compilation block is not in a context where it
+        // should be translated into an if expression we simply extract the
+        // first branch (for now).
+        rule!(
+            (ifConfigDecl
+                clauses: (ifConfigClause elements: _* @items)
+                clauses: _* @@rest)
+            where !ctx.conditional_compilation_as_expr
+            =>
+            _* { items }
+        ),
+        // A conditional compilation block is translated into `if_expr` nodes
+        // with branches occurring nested within the else branch.
+        rule!(
+            (ifConfigDecl clauses: _* @@clauses) @@declaration
+            =>
+            expr {
+                // Revert `conditional_compilation_as_expr` before processing
+                // clauses. Note that if a clause contains a nested conditional
+                // compilation block, then that block will be wrapped in another
+                // `codeBlockItem` which will flip this back to `true`.
+                ctx.conditional_compilation_as_expr = false;
+                ctx.conditional_compilation_tail = None;
+                if ctx.in_postfix_conditional_compilation
+                    && let Some(clause) = clauses.last()
+                    && input_child(&ctx, *clause, "condition").is_some()
+                {
+                    // In a postfix `#if` without an `#else` clause, synthesize
+                    // an `else { #base }` branch so the expression evaluates to
+                    // `#base` when no condition matches.
+                    let else_location =
+                        ctx.source_range(*clause).map(yeast::Range::empty_at_end);
+                    ctx.conditional_compilation_tail = Some(tree!((block
+                        stmt: (identifier "#base" location: {else_location})
+                        location: {else_location})));
+                }
+                for clause in clauses.into_iter().rev() {
+                    ctx.conditional_compilation_tail = ctx.translate(clause).into_iter().next();
+                }
+                let result = ctx.conditional_compilation_tail.expect("conditional compilation has no clauses");
+                ctx.set_node_source_range(result, ctx.source_range(declaration))
+            }
+        ),
+        // A single clause is mapped to an if expression with the tail of
+        // already processed clauses (stored in `conditional_compilation_tail`)
+        // inserted into the else branch.
+        rule!(
+            (ifConfigClause condition: @@condition elements: _* @@items)
+            =>
+            if_expr {
+                let is_postfix = mem::take(&mut ctx.in_postfix_conditional_compilation);
+                let condition = ctx.translate(condition);
+                let then_block = conditional_compilation_body(&mut ctx, is_postfix, items);
+                tree!((if_expr
+                    // Mark this `if_expr` as coming from conditional compilation.
+                    modifier: (modifier "conditional_compilation")
+                    condition: {condition}
+                    then: {then_block}
+                    else: {ctx.conditional_compilation_tail}))
+            }
+        ),
+        // A conditional compilation clause without a condition (a final `#else`
+        // block).
+        rule!(
+            (ifConfigClause elements: _* @@items)
+            =>
+            block {
+                let is_postfix = mem::take(&mut ctx.in_postfix_conditional_compilation);
+                if is_postfix && items.is_empty() {
+                    let end = ctx.source_range.map(yeast::Range::empty_at_end);
+                    tree!((block stmt: (identifier "#base" location: {end})))
+                } else {
+                    conditional_compilation_body(&mut ctx, is_postfix, items)
+                }
+            }
+        ),
+        // A postfix conditional compilation expression. Desugar into a
+        // let-expression block `{ let #base = <base>; if COND { #base.foo() } ... }`
+        // so the base expression is evaluated once rather than cloned into
+        // every branch. When `base` is absent (nested directly inside another
+        // postfix `#if` clause), `#base` from the enclosing scope is reused.
+        rule!(
+            (postfixIfConfigExpr base: _? @base config: @@config)
+            =>
+            expr {
+                ctx.in_postfix_conditional_compilation = true;
+                ctx.conditional_compilation_as_expr = true;
+                let if_expr = ctx.translate(config)[0];
+                if let Some(base) = base {
+                    let base_start = ctx.source_range(base).map(yeast::Range::empty_at_start);
+                    let let_decl = tree!((variable_declaration
+                        modifier: (modifier "let" location: {base_start})
+                        pattern: (identifier "#base" location: {base_start})
+                        value: {base}));
+                    tree!((block stmt: {let_decl} stmt: {if_expr}))
+                } else {
+                    if_expr
+                }
+            }
         ),
         // ---- Control flow ----
         // An `if`/`else` expression. Conditions are joined via `and_chain`; the
@@ -1044,22 +1487,29 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
             =>
             (key_value_pair key: {key} value: {value})
         ),
-        // A subscript access (`xs[0]`) is modelled as a call. swift-syntax does
-        // report a distinct `subscriptCallExpr`, so giving
-        // subscripts their own shape needs only a `subscript_expr` node in
-        // ast_types.yml and a remap here.
+        // A subscript access (`xs[0]`) is modelled as a call to a member named
+        // `subscript` on the subscripted value, i.e. `xs.subscript(0)`. This
+        // matches the `subscript` methods emitted for `subscriptDecl`s.
         rule!(
             (subscriptCallExpr
                 calledExpression: @callee
+                leftSquare: @@left_square
                 arguments: _* @args
                 trailingClosure: _? @trailing
                 additionalTrailingClosures: _* @additional)
             =>
-            (call_expr
-                callee: {callee}
-                argument: {args}
-                argument: {trailing.map(|trailing| tree!((argument value: {trailing})))}
-                argument: {additional})
+            call_expr {
+                let member = tree!((member_access_expr
+                    base: {callee}
+                    member_name_node: (identifier "subscript" location: {left_square})
+                    location: {callee}
+                    location: {left_square}));
+                tree!((call_expr
+                    callee: {member}
+                    argument: {args}
+                    argument: {trailing.map(|trailing| tree!((argument value: {trailing})))}
+                    argument: {additional}))
+            }
         ),
         // ---- Optionals and errors ----
         // Optional chaining — unwrap the marker
@@ -1087,7 +1537,7 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
                 expression: @e)
             =>
             expr {
-                let op = format!("try{}", m.map(|m| ctx.source_text(m)).unwrap_or_default());
+                let op = format!("try{}", m.map_or_default(|m| ctx.source_text(m)));
                 let operator = tree!((prefix_operator #{op}
                     location: {keyword}
                     location: {m}));
@@ -1128,7 +1578,7 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         rule!((catchClause body: @body) => (catch_clause body: {body})),
         // As expression (type cast) — as?, as!
         rule!((asExpr expression: @val asKeyword: @@keyword questionOrExclamationMark: _? @@mark type: @ty) => type_cast_expr {
-            let op = format!("as{}", mark.map(|m| ctx.source_text(m)).unwrap_or_default());
+            let op = format!("as{}", mark.map_or_default(|m| ctx.source_text(m)));
             let operator = tree!((infix_operator #{op}
                 location: {keyword}
                 location: {mark}));
@@ -1142,6 +1592,18 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         // Await expression → unary_expr with operator "await"
         rule!((awaitExpr awaitKeyword: @@keyword expression: @val) => (unary_expr
             operator: (prefix_operator "await" location: {keyword})
+            operand: {val})),
+        rule!((borrowExpr borrowKeyword: @@keyword expression: @val) => (unary_expr
+            operator: (prefix_operator #{keyword})
+            operand: {val})),
+        rule!((consumeExpr consumeKeyword: @@keyword expression: @val) => (unary_expr
+            operator: (prefix_operator #{keyword})
+            operand: {val})),
+        rule!((copyExpr copyKeyword: @@keyword expression: @val) => (unary_expr
+            operator: (prefix_operator #{keyword})
+            operand: {val})),
+        rule!((unsafeExpr unsafeKeyword: @@keyword expression: @val) => (unary_expr
+            operator: (prefix_operator #{keyword})
             operand: {val})),
         // Force-unwrap (`x!`) → postfix unary_expr, via swift-syntax's dedicated
         // `forceUnwrapExpr` node.
@@ -1228,6 +1690,10 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
                 base: (identifier #{name})
                 type_argument: {args})
         ),
+        // A type in expression position (e.g. the `Int` in an unresolved
+        // `a as Int .& b`). Types are already expressions in the unified AST,
+        // so the wrapper is dropped in favour of the translated type.
+        rule!((typeExpr type: @t) => expr { t }),
         // A named type (`Int`). `identifierType.name` is the type-name token.
         rule!((identifierType name: @@n) => (identifier #{n})),
         // A qualified type (`Outer.Inner`, `NSString.CompareOptions`). swift-syntax
@@ -1543,14 +2009,9 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         // these roots is discarded with its parent and needs no separate rule.
         // Explicit empty content preserves their existing representation
         // instead of inheriting the matched source text.
-        rule!((borrowExpr) => (unsupported_node "")),
         rule!((classRestrictionType) => (unsupported_node "")),
         rule!((compositionType) => (unsupported_node "")),
-        rule!((consumeExpr) => (unsupported_node "")),
-        rule!((copyExpr) => (unsupported_node "")),
         rule!((discardStmt) => (unsupported_node "")),
-        rule!((fallThroughStmt) => (unsupported_node "")),
-        rule!((ifConfigDecl) => (unsupported_node "")),
         rule!((implicitlyUnwrappedOptionalType) => (unsupported_node "")),
         rule!((inlineArrayType) => (unsupported_node "")),
         rule!((keyPathExpr) => (unsupported_node "")),
@@ -1562,13 +2023,9 @@ fn translation_rules() -> Vec<Rule<SwiftContext>> {
         rule!((packElementType) => (unsupported_node "")),
         rule!((packExpansionExpr) => (unsupported_node "")),
         rule!((packExpansionType) => (unsupported_node "")),
-        rule!((postfixIfConfigExpr) => (unsupported_node "")),
         rule!((poundSourceLocation) => (unsupported_node "")),
         rule!((precedenceGroupDecl) => (unsupported_node "")),
-        rule!((subscriptDecl) => (unsupported_node "")),
         rule!((suppressedType) => (unsupported_node "")),
-        rule!((typeExpr) => (unsupported_node "")),
-        rule!((unsafeExpr) => (unsupported_node "")),
         rule!((yieldStmt) => (unsupported_node "")),
         // Anything reaching this final generic handler has neither a
         // dedicated rule nor an explicit unsupported entry.
@@ -1598,13 +2055,33 @@ pub fn language_spec(desugared_ast_schema: &'static str) -> desugaring::Language
         .with_ignored_location_fields(["trailingComma"])
         .add_phase("translate", translation_rules())
         .with_output_node_types_yaml(desugared_ast_schema);
-    let desugarer =
-        ConcreteDesugarer::without_language(config).expect("failed to build Swift desugarer");
-    desugaring::LanguageSpec {
+    desugaring::LanguageSpecBuilder {
         prefix: "swift",
         parser: Box::new(super::swift_parse::parse),
-        node_types: "",
+        desugaring: config,
         file_globs: vec!["*.swift".into(), "*.swiftinterface".into()],
-        desugarer: Box::new(desugarer),
+        post_extract: Some(Box::new(
+            |context: &SwiftContext,
+             labels: &desugaring::OutputLabels,
+             trap_writer: &mut codeql_extractor::trap::Writer| {
+                for (node, value) in context.interpreted_strings.borrow().iter() {
+                    let node_labels = labels.get(node).ok_or_else(|| {
+                        format!(
+                            "interpreted string references unreachable output node {}",
+                            node.0
+                        )
+                    })?;
+                    for label in node_labels {
+                        trap_writer.add_tuple(
+                            STRING_VALUE_TABLE,
+                            vec![(*label).into(), value.clone().into()],
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )),
     }
+    .build()
+    .expect("failed to build Swift desugarer")
 }

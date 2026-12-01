@@ -1,19 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Id, OutputId};
+use crate::{OutputId, TreeId};
 
 #[derive(Debug, Clone)]
-pub struct Captures {
+pub struct Captures<Id: TreeId = crate::Id> {
     captures: BTreeMap<&'static str, Vec<Id>>,
 }
 
-impl Default for Captures {
+impl<Id: TreeId> Default for Captures<Id> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Captures {
+impl<Id: TreeId> Captures<Id> {
     pub fn new() -> Self {
         Captures {
             captures: BTreeMap::new(),
@@ -47,17 +47,54 @@ impl Captures {
     pub fn get_opt(&self, key: &str) -> Option<Id> {
         self.captures
             .get(key)
-            .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None })
+            .and_then(|ids| (ids.len() == 1).then(|| ids[0]))
     }
 
     pub fn insert(&mut self, key: &'static str, id: Id) {
         self.captures.entry(key).or_default().push(id);
     }
 
+    pub fn merge(&mut self, other: &Captures<Id>) {
+        for (key, ids) in &other.captures {
+            self.captures.entry(key).or_default().extend(ids);
+        }
+    }
+
+    pub fn un_star<'a>(
+        &'a self,
+        children: &'a BTreeSet<&'static str>,
+    ) -> Result<impl Iterator<Item = Captures<Id>> + 'a, String> {
+        let mut id_iter = children.iter();
+
+        if let Some(fst) = id_iter.next() {
+            let repeats = self
+                .captures
+                .get(fst)
+                .ok_or_else(|| format!("No variable named {fst}"))?
+                .len();
+            // TODO: better error on missing capture
+            if id_iter.any(|id| self.captures.get(id).map_or(0, Vec::len) != repeats) {
+                return Err("Repeated captures must have the same number of matches".to_string());
+            }
+            Ok((0..repeats).map(move |iter| {
+                let mut new_vars = Captures::new();
+                for id in children {
+                    let child_capture = self.captures.get(id).unwrap()[iter];
+                    new_vars.captures.insert(id, vec![child_capture]);
+                }
+                new_vars
+            }))
+        } else {
+            Err("Repeated captures must have at least one capture".to_string())
+        }
+    }
+}
+
+impl Captures<crate::Id> {
     pub(crate) fn translate_except(
         &self,
         skip: &[&str],
-        mut f: impl FnMut(Id) -> Vec<OutputId>,
+        mut f: impl FnMut(crate::Id) -> Vec<OutputId>,
     ) -> TranslatedCaptures {
         let mut translated = TranslatedCaptures::new();
         for (name, ids) in &self.captures {
@@ -71,41 +108,6 @@ impl Captures {
             }
         }
         translated
-    }
-
-    pub fn merge(&mut self, other: &Captures) {
-        for (key, ids) in &other.captures {
-            self.captures.entry(key).or_default().extend(ids);
-        }
-    }
-
-    pub fn un_star<'a>(
-        &'a self,
-        children: &'a BTreeSet<&'static str>,
-    ) -> Result<impl Iterator<Item = Captures> + 'a, String> {
-        let mut id_iter = children.iter();
-
-        if let Some(fst) = id_iter.next() {
-            let repeats = self
-                .captures
-                .get(fst)
-                .ok_or_else(|| format!("No variable named {fst}"))?
-                .len();
-            // TODO: better error on missing capture
-            if id_iter.any(|id| self.captures.get(id).map(Vec::len).unwrap_or(0) != repeats) {
-                return Err("Repeated captures must have the same number of matches".to_string());
-            }
-            Ok((0..repeats).map(move |iter| {
-                let mut new_vars: Captures = Captures::new();
-                for id in children {
-                    let child_capture = self.captures.get(id).unwrap()[iter];
-                    new_vars.captures.insert(id, vec![child_capture]);
-                }
-                new_vars
-            }))
-        } else {
-            Err("Repeated captures must have at least one capture".to_string())
-        }
     }
 }
 
@@ -144,7 +146,7 @@ impl TranslatedCaptures {
     pub fn get_opt(&self, key: &str) -> Option<OutputId> {
         self.captures
             .get(key)
-            .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None })
+            .and_then(|ids| (ids.len() == 1).then(|| ids[0]))
     }
 
     fn insert(&mut self, key: &'static str, id: OutputId) {

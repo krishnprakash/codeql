@@ -2,6 +2,7 @@ overlay[local?]
 module;
 
 private import go
+private import semmle.go.dataflow.SsaImpl as SsaImpl
 private import semmle.go.controlflow.Guards
 private import DataFlowUtil
 private import DataFlowImplCommon
@@ -69,32 +70,10 @@ predicate basicLocalFlowStep(Node nodeFrom, Node nodeTo) {
     else nodeTo.asInstruction() = evalAssert
   )
   or
-  // Instruction -> SSA defn
-  exists(IR::Instruction pred, SsaExplicitDefinition succ |
-    succ.getRhs() = pred and
-    (
-      nodeFrom = instructionNode(pred) or
-      nodeFrom.(PostUpdateNode).getPreUpdateNode() = instructionNode(pred)
-    ) and
-    nodeTo = ssaNode(succ.getVariable())
-  )
-  or
-  // SSA defn -> first SSA use
-  exists(SsaDefinition pred, IR::Instruction succ | succ = pred.getAFirstUse() |
-    (pred instanceof SsaExplicitDefinition or pred instanceof SsaVariableCapture) and
-    nodeFrom = ssaNode(pred.getVariable()) and
-    nodeTo = instructionNode(succ)
-  )
-  or
-  // SSA use -> successive SSA use
-  // Note this case includes Phi node traversal
-  exists(IR::Instruction pred, IR::Instruction succ | succ = getAnAdjacentUse(pred) |
-    (
-      nodeFrom = instructionNode(pred) or
-      nodeFrom.(PostUpdateNode).getPreUpdateNode() = instructionNode(pred)
-    ) and
-    nodeTo = instructionNode(succ) and
-    nodeTo != nodeFrom
+  exists(SsaImpl::DataFlowIntegration::Node pred, SsaImpl::DataFlowIntegration::Node succ |
+    SsaImpl::DataFlowIntegration::localFlowStep(_, pred, succ, _) and
+    nodeFrom = getNodeFromSsaNode(pred) and
+    nodeTo = getNodeFromSsaNode(succ)
   )
 }
 
@@ -125,14 +104,16 @@ predicate jumpStep(Node n1, Node n2) {
     isValueEntityRead(v, n2)
   )
   or
-  exists(SsaExplicitDefinition def, SsaVariableCapture succ |
+  exists(SsaExplicitWrite def, SsaUncertainWrite succ |
     succ.getSourceVariable() = def.getSourceVariable() and
     n2 = ssaNode(succ)
   |
-    not exists(def.getAFirstUse()) and n1 = ssaNode(def)
+    not SsaImpl::firstUse(def, _) and n1 = ssaNode(def)
     or
     exists(IR::Instruction lastUse |
-      lastUse = getAnAdjacentUse*(def.getAFirstUse()) and
+      exists(IR::Instruction firstUse |
+        SsaImpl::firstUse(def, firstUse) and lastUse = getAnAdjacentUse*(firstUse)
+      ) and
       not exists(getAnAdjacentUse(lastUse))
     |
       n1 = instructionNode(lastUse) or
@@ -328,21 +309,6 @@ class DataFlowCallable extends TDataFlowCallable {
     result = this.asFileScope().getLocation() or
     result = this.asSummarizedCallable().getLocation()
   }
-
-  /**
-   * DEPRECATED: Use `getLocation()` instead.
-   *
-   * Holds if this callable is at the specified location.
-   * The location spans column `startcolumn` of line `startline` to
-   * column `endcolumn` of line `endline` in file `filepath`.
-   * For more information, see
-   * [Locations](https://codeql.github.com/docs/writing-codeql-queries/providing-locations-in-codeql-queries/).
-   */
-  deprecated predicate hasLocationInfo(
-    string filepath, int startline, int startcolumn, int endline, int endcolumn
-  ) {
-    this.getLocation().hasLocationInfo(filepath, startline, startcolumn, endline, endcolumn)
-  }
 }
 
 /** A function call relevant for data flow. */
@@ -375,9 +341,9 @@ class DataFlowCall extends Expr {
 private predicate constantBooleanExpr(Expr e, boolean val) {
   e.getBoolValue() = val
   or
-  exists(SsaExplicitDefinition v, Expr src |
-    IR::evalExprInstruction(e) = v.getVariable().getAUse() and
-    IR::evalExprInstruction(src) = v.getRhs() and
+  exists(SsaExplicitWrite def, Expr src |
+    e = def.getARead() and
+    IR::evalExprInstruction(src) = def.getDefinition().getRhs() and
     constantBooleanExpr(src, val)
   )
 }
@@ -445,7 +411,13 @@ Node getArgument(CallNode c, int i) {
 }
 
 /** Holds if `n` should be hidden from path explanations. */
-predicate nodeIsHidden(Node n) { n instanceof FlowSummaryNode }
+predicate nodeIsHidden(Node n) {
+  n instanceof FlowSummaryNode
+  or
+  n instanceof SsaSynthReadNode
+  or
+  n.(SsaNode).getDefinition() instanceof SsaImpl::PhiNode
+}
 
 class LambdaCallKind = Unit;
 

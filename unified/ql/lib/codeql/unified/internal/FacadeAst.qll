@@ -9,6 +9,7 @@ private import AstPlugin
 private import codeql.files.FileSystem
 private import codeql.unified.internal.NameBinding as NameBinding
 private import codeql.unified.internal.typeinference.TypeMention as TypeMention
+private import codeql.unified.internal.ControlFlowGraph::Public
 
 module Unified {
   private import Ast::Unified as G
@@ -114,17 +115,7 @@ module Unified {
   /** An expression */
   class Expr extends G::Expr {
     /** Gets the string value of this expression, if it is a known string constant. */
-    string getStringValue() {
-      // TODO: we'll want to cook the string literals extractor-side, but for now
-      // just strip the quotes here and ignore escape sequences.
-      exists(string text | text = this.(StringLiteral).getValue() |
-        result = text.regexpCapture("\"(.*)\"", 1)
-        or
-        // Constant-segments of string interpolations are represented as string literals, but their raw text does not have quotes
-        not exists(text.regexpCapture("\"(.*)\"", 1)) and
-        result = text
-      )
-    }
+    string getStringValue() { result = this.(StringLiteral).getInterpretedValue() }
 
     /** Gets the immediately-enclosing expression, skipping over intermediate sub-nodes like `Argument`, and without crossing a function boundary. */
     Expr getEnclosingExpr() {
@@ -133,6 +124,17 @@ module Unified {
       or
       result = this.getParent().(Argument).getParent()
     }
+
+    /** Gets the `ControlFlowNode` corresponding to this expression. */
+    ControlFlowNode getControlFlowNode() { result.injects(this) }
+
+    /** Gets the basic block containing this expression. */
+    BasicBlock getBasicBlock() { result = this.getControlFlowNode().getBasicBlock() }
+  }
+
+  class StringLiteral extends G::StringLiteral {
+    /** Gets the interpreted value of this string literal or constant segment. */
+    string getInterpretedValue() { unified_string_literal_interpreted(this, result) }
   }
 
   class AccessorDeclaration extends G::AccessorDeclaration {
@@ -142,7 +144,7 @@ module Unified {
 
   class Argument extends G::Argument {
     /** Gets the name of this argument. */
-    string getName() { result = this.getNameNode().getValue() }
+    string getName() { result = this.getNameNode().getValue() and result != "_" }
 
     /** Holds if this is a positional argument. */
     predicate isPositional() { not exists(this.getName()) }
@@ -436,8 +438,27 @@ module Unified {
 
   /** A function expression. */
   class FunctionExpr extends G::FunctionExpr {
-    /** Gets the number of parameters of this function. */
-    int getNumberOfParameters() { result = count(this.getAParameter()) }
+    /**
+     * Gets the number of implicit positional parameters of this function.
+     *
+     * These are parameters that are not declared, but are inferred from
+     * occurrences in this function's body such as Swift's `$0`, `$1`, `$2`, ...
+     */
+    int getNumberOfImplicitParameters() {
+      result = max(int n | exists(getImplicitFunctionExprParamName(this, n)) | n) + 1
+      or
+      not exists(getImplicitFunctionExprParamName(this, _)) and
+      result = 0
+    }
+
+    /** Gets the number of explicit or implicit parameters of this function. */
+    int getNumberOfParameters() {
+      this.getNumberOfImplicitParameters() > 0 and
+      result = this.getNumberOfImplicitParameters()
+      or
+      this.getNumberOfImplicitParameters() = 0 and
+      result = count(this.getAParameter())
+    }
   }
 
   class ArrayLiteral extends G::ArrayLiteral {
@@ -475,8 +496,31 @@ module Unified {
     SetterDeclaration() { this.getAccessorKind().getValue() = "set" }
   }
 
+  /**
+   * A function declaration with a parameter whose external name is the reserved name `#newValue`,
+   * representing a setter that is invoked via call syntax when a call appears as an assignment
+   * target or is otherwise updated in place. Such a call to `foo` invokes the setter method named
+   * `foo`, rather than the ordinary method `foo`, passing the new value as the `#newValue` argument.
+   *
+   * For example, the setter of a Swift subscript declaration:
+   * ```swift
+   * subscript(i: Int) -> String {
+   *   get { "42" }
+   *   set { print(newValue) } // setter method declaration, with parameters `i` and `newValue`
+   * }
+   * ```
+   */
+  final class SetterMethodDeclaration extends FunctionDeclaration {
+    SetterMethodDeclaration() {
+      this.getAParameter().getExternalNameNode().getValue() = "#newValue"
+    }
+  }
+
   /** An `if` statement or conditional expression. */
   class IfExpr extends G::IfExpr {
+    /** Holds if this expression represents conditional compilation. */
+    predicate isConditionalCompilation() { this.hasModifier("conditional_compilation") }
+
     /** Gets then `then` or `else` branch. */
     Expr getABranch() { result = [this.getThen(), this.getElse()] }
   }

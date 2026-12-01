@@ -22,6 +22,10 @@ private module GuardsInput implements SharedGuards::InputSig<Location, ControlFl
 
   class Expr = CS::Expr;
 
+  predicate nodeIsAfterValue(ControlFlowNode node, Expr e, ConditionalSuccessor s) {
+    node.isAfterValue(e, s)
+  }
+
   private newtype TConstantValue =
     TStringValue(string value) { any(StringLiteral s).getValue() = value }
 
@@ -425,11 +429,6 @@ class DereferenceableExpr extends Expr {
     )
   }
 }
-
-/**
- * DEPRECATED: Use `EnumerableCollectionExpr` instead.
- */
-deprecated class CollectionExpr = EnumerableCollectionExpr;
 
 /**
  * An expression that evaluates to a collection. That is, an expression whose

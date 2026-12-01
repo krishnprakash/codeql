@@ -133,15 +133,25 @@ private class SwiftTypeInferencePlugin extends Plugin::TypeInferencePlugin {
 
   bindingset[t, arity, i]
   override predicate functionInvokeSignature(Type t, int arity, int i, int j, TypePath path) {
-    j = 1 and
+    j = 0 and
     path = TypePath::singleton(getTupleTypeParameter(arity, i)) and
-    exists(t)
+    t instanceof FunctionType
   }
 
   override Type getTupleType(int arity) { result.(TupleType).getArity() = arity }
 
   override predicate tupleField(Type tuple, string name, VariableDeclaration field) {
     field = tuple.(TupleType).getField(name)
+  }
+
+  override predicate stepLanguageSpecific(AstNode n1, TypePath prefix1, AstNode n2, TypePath prefix2) {
+    n2 =
+      any(UnaryExpr expr |
+        n1 = expr.getOperand() and
+        expr.getOperator().(PrefixOperator).getValue() = ["borrow", "consume", "copy", "unsafe"] and
+        prefix1.isEmpty() and
+        prefix2.isEmpty()
+      )
   }
 
   override Type inferType(AstNode n, TypePath path) {
